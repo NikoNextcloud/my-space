@@ -5,6 +5,7 @@ const files = [
   "index.html",
   "styles.css",
   "app.js",
+  "github-public.js",
   "projects.js",
   "links.js",
   "sync-config.js",

@@ -1,4 +1,10 @@
 import { projects, emptyDocument } from "./projects.js";
+import { comparePublicPR, publicGitHub, pullsPath } from "./github-public.js";
+
+const githubSnapshotURL =
+  "https://raw.githubusercontent.com/NikoNextcloud/my-space/github-status/github-status.json";
+const githubPollInterval = 5 * 60 * 1000;
+const githubMaxAge = 2 * 60 * 60 * 1000;
 const $ = (s) => document.querySelector(s),
   esc = (s) =>
     String(s ?? "").replace(
@@ -31,8 +37,14 @@ const uid = () => crypto.randomUUID(),
 const docs = {},
   revisions = {},
   live = {},
-  reviews = {};
-let persistent = false,
+  reviews = {},
+  reviewChecklist = new Set();
+let hasSourceApi = false,
+  persistent = false,
+  githubSnapshot,
+  githubSnapshotError = "",
+  pagedPulls,
+  pagingPulls = false,
   storageReady = false,
   storageBlocked = false,
   tab = "summary",
@@ -102,7 +114,17 @@ function projectData(p) {
   return { ...p, ...docs[p.id]?.links };
 }
 function source(p, key) {
-  return live[p.id]?.[key];
+  if (hasSourceApi) return live[p.id]?.[key];
+  const repo = projectData(p).repo;
+  if (!repo) return;
+  const entry = githubSnapshot?.projects[p.id];
+  if (entry?.repo?.full_name?.toLowerCase() === repo.toLowerCase()) {
+    if (entry[key] !== undefined) return { data: entry[key] };
+    return;
+  }
+  if (githubSnapshot && key === "repo") {
+    return { error: "Няма публични GitHub данни за това хранилище." };
+  }
 }
 function sourceData(p, key) {
   return source(p, key)?.data;
@@ -229,6 +251,13 @@ function currentRuns(p) {
   }
   return [...latest.values()];
 }
+function publicTestResult(p) {
+  const tests = sourceData(p, "tests") || [];
+  return tests.find((test) => ["failure", "timed_out"].includes(test.conclusion))
+    || tests.find((test) => test.status !== "completed")
+    || tests.find((test) => test.conclusion !== "success")
+    || tests[0];
+}
 function check(p, kind) {
   const runs = currentRuns(p);
   if (kind === "seo") {
@@ -263,7 +292,9 @@ function check(p, kind) {
     build: /build|сборка/i,
     deploy: /deploy|pages|vercel/i,
   }[kind];
-  const match = runs.find((r) => pattern?.test(r.name));
+  const match = kind === "tests" && !hasSourceApi
+    ? publicTestResult(p)
+    : runs.find((r) => pattern?.test(r.name));
   if (!match) return { label: "Непроверено", style: "" };
   return {
     label:
@@ -299,7 +330,7 @@ function projectCard(p) {
   const prs = sourceData(p, "pulls"),
     commit = sourceData(p, "commits")?.[0],
     s = source(p, "repo");
-  return `<article class="project-card" style="--project-color:${p.color}"><div class="card-heading"><span class="project-logo">${p.initials}</span>${badge(state(p))}</div><h3><a href="#project/${p.id}">${esc(p.name)}</a></h3><div class="category">${esc(p.category)}</div><p class="description">${esc(p.description)}</p>${checkRow(p)}<div class="card-foot"><span>⑂ ${prs ? prs.filter((r) => r.state === "open").length : "—"} отворени PR</span><a href="#project/${p.id}">Към таблото <span>→</span></a></div><div class="card-meta">${commit ? `Последно: ${esc(commit.commit?.message?.split("\n")[0])}` : s?.error ? esc(s.error) : p.repo ? "Очаква обновяване от GitHub" : projectData(p).site ? "Достъп чрез уеб адрес" : "Добави адрес на хранилището"}${Object.values(live[p.id] || {}).some((value) => value.stale) ? " · Има остарели данни" : ""}</div>${projectData(p).site ? `<div class="app-launch">${link(projectData(p).site, "Отвори приложението", "button subtle")}</div>` : ""}</article>`;
+  return `<article class="project-card" style="--project-color:${p.color}"><div class="card-heading"><span class="project-logo">${p.initials}</span>${badge(state(p))}</div><h3><a href="#project/${p.id}">${esc(p.name)}</a></h3><div class="category">${esc(p.category)}</div><p class="description">${esc(p.description)}</p>${checkRow(p)}<div class="card-foot"><span>⑂ ${prs ? prs.filter((r) => r.state === "open").length : "—"} отворени PR</span><a href="#project/${p.id}">Към таблото <span>→</span></a></div><div class="card-meta">${commit ? `Последно: ${esc(commit.commit?.message?.split("\n")[0])}` : s?.error ? esc(s.error) : projectData(p).repo ? "Очаква обновяване от GitHub" : projectData(p).site ? "Достъп чрез уеб адрес" : "Добави адрес на хранилището"}${Object.values(live[p.id] || {}).some((value) => value.stale) ? " · Има остарели данни" : ""}</div>${projectData(p).site ? `<div class="app-launch">${link(projectData(p).site, "Отвори приложението", "button subtle")}</div>` : ""}</article>`;
 }
 function guard() {
   return `<section class="panel guard-card"><div class="guard-icon">♧</div><h2>Всяка промяна минава през теб.</h2><p>Работното пространство събира данни и подготвя решения. Публикуването изисква отделно одобрение за конкретната версия.</p><ul><li>Без автоматично сливане на PR</li><li>Без автоматичен deploy</li><li>Съхранена история на редакциите</li></ul></section>`;
@@ -446,7 +477,7 @@ function renderProject(p) {
   }<button class="button primary" data-add="tasks" data-project="${p.id}">＋ Следваща задача</button></section><section class="panel" style="margin-top:16px"><h2>Текущи проблеми</h2>${sourceError(source(p, "issues"))}${issues.map((i) => `<div class="record"><h3>${link(i.html_url, "#" + i.number + " " + i.title)}</h3></div>`).join("") || '<p class="muted">Няма заредени отворени issues. Това не потвърждава липса на проблеми.</p>'}</section></div></div><div style="margin-top:16px">${checksPanel(p)}</div>`;
 }
 function renderPulls(p, container) {
-  const prs = sourceData(p, "pulls") || [],
+  const prs = (prPage > 1 && !hasSourceApi ? pagedPulls : sourceData(p, "pulls")) || [],
     shown = prs.filter((r) =>
       prFilter === "open"
         ? r.state === "open"
@@ -454,10 +485,13 @@ function renderPulls(p, container) {
           ? !!r.merged_at
           : r.state === "closed" && !r.merged_at,
     );
-  container.innerHTML = `<section class="panel"><div class="section-top"><h2>Pull requests</h2><select id="prFilter" aria-label="Статус на PR"><option value="open" ${prFilter === "open" ? "selected" : ""}>Отворени</option><option value="merged" ${prFilter === "merged" ? "selected" : ""}>Обединени</option><option value="closed" ${prFilter === "closed" ? "selected" : ""}>Затворени</option></select></div><p class="muted">Страница ${prPage} · до 30 PR-а, подредени по последна промяна.</p>${sourceError(source(p, "pulls"))}<div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Клон</th><th>Статус</th><th>Сравнение</th></tr></thead><tbody>${shown.map((r) => `<tr><td>${link(r.html_url, "#" + r.number + " " + r.title)}<small>${date(r.updated_at, true)}</small></td><td class="mono">${esc(r.head?.ref)} → ${esc(r.base?.ref)}</td><td>${badge(r.merged_at ? "active" : r.state === "closed" ? "closed" : "review", r.merged_at ? "Обединен" : r.draft ? "Draft" : r.state === "closed" ? "Затворен" : "Отворен")}</td><td><button class="button subtle" data-compare="${r.number}" data-project="${p.id}">Сравни →</button></td></tr>`).join("") || '<tr><td colspan="4">Няма PR-и с този статус в прочетената страница.</td></tr>'}</tbody></table></div><div class="pagination"><button class="button subtle" id="previousPR" ${prPage === 1 ? "disabled" : ""}>← Предишни</button><button class="button subtle" id="nextPR" ${prs.length < 30 ? "disabled" : ""}>Следващи →</button></div><div id="comparison">${compare?.project === p.id ? comparisonHTML(p, compare) : ""}</div></section>`;
+  container.innerHTML = `<section class="panel"><div class="section-top"><h2>Pull requests</h2><select id="prFilter" aria-label="Статус на PR"><option value="open" ${prFilter === "open" ? "selected" : ""}>Отворени</option><option value="merged" ${prFilter === "merged" ? "selected" : ""}>Обединени</option><option value="closed" ${prFilter === "closed" ? "selected" : ""}>Затворени</option></select></div><p class="muted">Страница ${prPage} · до 30 PR-а, подредени по последна промяна.</p>${sourceError(source(p, "pulls") || source(p, "repo"))}<div class="table-wrap"><table><thead><tr><th>Pull request</th><th>Клон</th><th>Статус</th><th>Сравнение</th></tr></thead><tbody>${shown.map((r) => `<tr><td>${link(r.html_url, "#" + r.number + " " + r.title)}<small>${date(r.updated_at, true)}</small></td><td class="mono">${esc(r.head?.ref)} → ${esc(r.base?.ref)}</td><td>${badge(r.merged_at ? "active" : r.state === "closed" ? "closed" : "review", r.merged_at ? "Обединен" : r.draft ? "Draft" : r.state === "closed" ? "Затворен" : "Отворен")}</td><td><button class="button subtle" data-compare="${r.number}" data-project="${p.id}">Сравни →</button></td></tr>`).join("") || '<tr><td colspan="4">Няма PR-и с този статус в прочетената страница.</td></tr>'}</tbody></table></div><div class="pagination"><button class="button subtle" id="previousPR" ${prPage === 1 || pagingPulls ? "disabled" : ""}>← Предишни</button><button class="button subtle" id="nextPR" ${prs.length < 30 || pagingPulls ? "disabled" : ""}>Следващи →</button></div><div id="comparison">${compare?.project === p.id ? comparisonHTML(p, compare) : ""}</div></section>`;
 }
 function checksPanel(p) {
-  const runs = sourceData(p, "runs")?.workflow_runs || [],
+  const runs = [
+      ...(sourceData(p, "tests") || []),
+      ...(sourceData(p, "runs")?.workflow_runs || []),
+    ],
     deps = deployments(p),
     seo = sourceData(p, "seo");
   return `<section class="panel"><h2>Тестове, build, deploy и SEO</h2><p class="muted">Източникът и commit-ът са показани за всяка проверка. Успешен build не потвърждава успешни тестове.</p>${checkRow(p)}${sourceError(source(p, "runs"))}<div class="table-wrap"><table><thead><tr><th>GitHub Actions</th><th>Commit / клон</th><th>Резултат</th></tr></thead><tbody>${runs.map((r) => `<tr><td>${link(r.html_url, r.name)}<small>${date(r.updated_at, true)}</small></td><td class="mono">${esc(r.head_sha?.slice(0, 8))}<small>${esc(r.head_branch)}</small></td><td>${badge(r.conclusion === "success" ? "active" : ["failure", "timed_out"].includes(r.conclusion) ? "failure" : "pending", r.conclusion || r.status)}</td></tr>`).join("") || '<tr><td colspan="3">Няма заредени workflow проверки.</td></tr>'}</tbody></table></div><h3>Vercel</h3>${sourceError(source(p, "vercel"))}${deps.map((d) => `<div class="check-detail"><div>${link(d.url ? "https://" + d.url : "", d.name || "Deployment")}<p>${esc(d.target || "preview")} · ${date(d.createdAt || d.created, true)} · ${esc(d.meta?.githubCommitSha?.slice(0, 8) || "SHA липсва")}</p></div>${badge((d.state || d.readyState) === "READY" ? "active" : "pending", d.state || d.readyState || "Непроверено")}</div>`).join("") || '<p class="muted">Няма потвърдени Vercel deployment данни за този проект.</p>'}<h3>SEO проверки</h3>${sourceError(source(p, "seo"))}${seo ? `<p class="muted">Общо: ${esc(seo.total ?? "—")} · показани до 30 проблема от последния наличен одит.</p>${(seo.issues || []).map((i) => `<div class="record"><h3>${esc(i.type || i.issue_type || i.title || "SEO проблем")}</h3><p>${esc(i.url || i.page_url || i.description || "")}</p><p>${esc(i.how_to_fix || "")}</p></div>`).join("")}` : '<p class="muted">SEO не е проверено. Не се стартира автоматичен платен одит.</p>'}</section>`;
@@ -481,7 +515,7 @@ function renderReview(ps) {
         })
         .join("") ||
       '<div class="empty"><strong>Няма заредени отворени PR-и.</strong>Обнови GitHub данните за проектите.</div>'
-    }</section><div class="bottom-grid"><section class="panel"><h2>Проверка преди одобрение</h2>${["Преглед на diff спрямо основния клон", "Успешни тестове за точния SHA", "Успешен build и проверена preview версия", "Проверка на телефон и компютър", "SEO проверка при промяна на публични страници", "Отделно одобрение за конкретния commit"].map((t) => `<label class="review-item review-form"><span>${t}</span><input type="checkbox" aria-label="${t}"></label>`).join("")}<p class="muted">Контролният списък е за текущата сесия. Той не разрешава външни действия.</p></section>${guard()}</div>`;
+    }</section><div class="bottom-grid"><section class="panel"><h2>Проверка преди одобрение</h2>${["Преглед на diff спрямо основния клон", "Успешни тестове за точния SHA", "Успешен build и проверена preview версия", "Проверка на телефон и компютър", "SEO проверка при промяна на публични страници", "Отделно одобрение за конкретния commit"].map((t) => `<label class="review-item review-form"><span>${t}</span><input type="checkbox" aria-label="${t}" data-review-check ${reviewChecklist.has(t) ? "checked" : ""}></label>`).join("")}<p class="muted">Контролният списък е за текущата сесия. Той не разрешава външни действия.</p></section>${guard()}</div>`;
 }
 function renderHistory(ps) {
   $("#view").innerHTML =
@@ -515,8 +549,11 @@ async function api(path, body) {
 async function loadWork() {
   try {
     const session = await api("/api/session");
-    persistent = session.persistent;
-    if (session.authenticated && !session.persistent) {
+    hasSourceApi =
+      typeof session.authenticated === "boolean" &&
+      typeof session.persistent === "boolean";
+    persistent = hasSourceApi && session.persistent;
+    if (hasSourceApi && session.authenticated && !session.persistent) {
       storageBlocked = true;
       throw new Error(
         "Работното хранилище не е свързано. Редакциите са временно блокирани.",
@@ -621,31 +658,78 @@ async function readSource(p, key, resource, extra = {}) {
     return { error: error.message };
   }
 }
-async function refresh() {
+function renderGitHubStatus() {
+  const notice = $("#githubNotice");
+  const stamp = githubSnapshot?.updatedAt;
+  const old = stamp && Date.now() - Date.parse(stamp) > githubMaxAge;
+  notice.hidden = false;
+  notice.textContent = [
+    stamp ? "GitHub · последно обновяване: " + date(stamp, true) : "GitHub · изчаква данни",
+    old || (stamp && githubSnapshotError) ? "Остарели данни" : "",
+    githubSnapshotError,
+  ].filter(Boolean).join(" · ");
+}
+
+async function refreshPublicChecks() {
+  try {
+    const response = await fetch(githubSnapshotURL, {
+      cache: "no-cache",
+      credentials: "omit",
+      signal: AbortSignal.timeout(10000),
+    });
+    if (response.status === 404)
+      throw new Error("Очаква се първото изпълнение на GitHub Actions.");
+    if (!response.ok) throw new Error("GitHub данните са временно недостъпни.");
+    const snapshot = await response.json();
+    if (
+      snapshot?.version !== 1 ||
+      !snapshot.projects ||
+      !Number.isFinite(Date.parse(snapshot.updatedAt))
+    ) {
+      throw new Error("Невалиден формат на GitHub данните.");
+    }
+    const changed = snapshot.updatedAt !== githubSnapshot?.updatedAt;
+    githubSnapshot = snapshot;
+    githubSnapshotError = "";
+    if (changed) render();
+  } catch (error) {
+    githubSnapshotError = error.message;
+  }
+  renderGitHubStatus();
+}
+
+async function refresh(manual = false) {
   if (loading) return;
   loading = true;
   $("#refreshButton").disabled = true;
   $("#refreshButton").textContent = "Обновяване…";
-  const route = current(),
-    ps =
-      route.view === "project"
-        ? projects.filter((p) => p.id === route.id)
-        : getProjects();
-  for (const p of ps) {
-    if (!projectData(p).repo) continue;
-    await Promise.all(
-      ["repo", "pulls", "commits", "issues", "runs"].map((key) =>
-        readSource(p, key, key, key === "pulls" ? { page: prPage } : {}),
-      ),
-    );
-    if (p.id === "vinilpechat")
-      await Promise.all([readSource(p, "vercel"), readSource(p, "seo")]);
-    render();
+  try {
+    if (!hasSourceApi) {
+      await refreshPublicChecks();
+      if (manual) toast(githubSnapshotError || "Заредени са последните налични GitHub данни.");
+      return;
+    }
+    const route = current();
+    const ps = route.view === "project"
+      ? projects.filter((p) => p.id === route.id)
+      : getProjects();
+    for (const p of ps) {
+      if (!projectData(p).repo) continue;
+      await Promise.all(
+        ["repo", "pulls", "commits", "issues", "runs"].map((key) =>
+          readSource(p, key, key, key === "pulls" ? { page: prPage } : {}),
+        ),
+      );
+      if (p.id === "vinilpechat")
+        await Promise.all([readSource(p, "vercel"), readSource(p, "seo")]);
+      render();
+    }
+    toast("Обновяването приключи. Виж статуса на всеки източник.");
+  } finally {
+    loading = false;
+    $("#refreshButton").disabled = false;
+    $("#refreshButton").innerHTML = "<span>↻</span> Обнови проверките";
   }
-  loading = false;
-  $("#refreshButton").disabled = false;
-  $("#refreshButton").innerHTML = "<span>↻</span> Обнови проверките";
-  toast("Обновяването приключи. Виж статуса на всеки източник.");
 }
 function openEditor(kind = "tasks", project = projects[0].id, id) {
   if (!storageReady) {
@@ -698,7 +782,7 @@ function historyDialog(p, kind, id) {
     );
   if (!$("#historyDialog").open) $("#historyDialog").showModal();
 }
-$("#refreshButton").onclick = refresh;
+$("#refreshButton").onclick = () => refresh(true);
 $("#themeToggle").onclick = toggleTheme;
 syncThemeButton();
 for (const id of ["search", "projectFilter", "statusFilter"])
@@ -707,6 +791,7 @@ window.addEventListener("hashchange", () => {
   tab = "summary";
   compare = null;
   prPage = 1;
+  pagedPulls = undefined;
   $("#sidebar").classList.remove("open");
   $("#menuButton").setAttribute("aria-expanded", "false");
   render();
@@ -802,6 +887,7 @@ document.addEventListener("click", async (event) => {
     location.hash = "project/" + p.id;
     setTimeout(() => {
       tab = "pulls";
+      prFilter = "open";
       render();
       document.querySelector(`[data-compare="${d.reviewOpen}"]`)?.click();
     }, 50);
@@ -809,19 +895,48 @@ document.addEventListener("click", async (event) => {
   if (d.compare) {
     target.disabled = true;
     target.textContent = "Сравняване…";
-    const result = await readSource(p, "compare", undefined, {
-      number: Number(d.compare),
-    });
+    const number = Number(d.compare);
+    const repo = sourceData(p, "repo")?.full_name;
+    let result;
+    try {
+      result = hasSourceApi
+        ? await readSource(p, "compare", undefined, { number })
+        : await comparePublicPR(repo, number);
+    } catch (error) {
+      result = { error: error.message };
+    }
+    if (current().id !== p.id || tab !== "pulls") return;
     compare = { ...result, project: p.id };
     render();
   }
   if (target.id === "nextPR" || target.id === "previousPR") {
-    prPage += target.id === "nextPR" ? 1 : -1;
-    await readSource(p, "pulls", "pulls", { page: prPage });
+    if (pagingPulls) return;
+    const page = prPage + (target.id === "nextPR" ? 1 : -1);
+    pagingPulls = true;
     render();
+    try {
+      if (hasSourceApi) await readSource(p, "pulls", "pulls", { page });
+      else if (page > 1) {
+        const repo = sourceData(p, "repo")?.full_name;
+        const pulls = await publicGitHub("/repos/" + repo + pullsPath(page));
+        if (current().id !== p.id) return;
+        pagedPulls = pulls;
+      }
+      if (current().id === p.id) prPage = page;
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      pagingPulls = false;
+      render();
+    }
   }
 });
 document.addEventListener("change", (event) => {
+  if (event.target.hasAttribute("data-review-check")) {
+    const item = event.target.getAttribute("aria-label");
+    if (event.target.checked) reviewChecklist.add(item);
+    else reviewChecklist.delete(item);
+  }
   if (event.target.id === "prFilter") {
     prFilter = event.target.value;
     render();
@@ -876,6 +991,9 @@ $("#settingsForm").onsubmit = async (event) => {
   try {
     await save(p, doc);
     live[p.id] = {};
+    prPage = 1;
+    pagedPulls = undefined;
+    compare = null;
     $("#settings").close();
     render();
     toast("Настройките са запазени с история.");
@@ -999,5 +1117,16 @@ for (const p of projects) {
 }
 render();
 loadWork().then(() => {
-  if (persistent && !storageBlocked) refresh();
+  $("#refreshButton").disabled = false;
+  if (!hasSourceApi) {
+    refresh();
+    setInterval(() => {
+      if (document.visibilityState === "visible") refresh();
+    }, githubPollInterval);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") refresh();
+    });
+  } else if (persistent && !storageBlocked) {
+    refresh();
+  }
 });
