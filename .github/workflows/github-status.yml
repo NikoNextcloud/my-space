@@ -1,0 +1,49 @@
+name: Refresh public project status
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/github-status.yml"
+      - "github-public.js"
+      - "projects.js"
+      - "scripts/github-snapshot.mjs"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: public-project-status
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.repository == 'NikoNextcloud/my-space' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Read public GitHub data
+        run: node scripts/github-snapshot.mjs "$RUNNER_TEMP/github-status.json"
+      - name: Update the data branch
+        shell: bash
+        run: |
+          ref=refs/heads/github-status
+          remote_ref=$(git ls-remote origin "$ref")
+          parent=()
+          if [[ -n "$remote_ref" ]]; then
+            git fetch --no-tags origin "$ref"
+            parent=(-p FETCH_HEAD)
+          fi
+          blob=$(git hash-object -w "$RUNNER_TEMP/github-status.json")
+          tree=$(printf '100644 blob %s\tgithub-status.json\n' "$blob" | git mktree)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          commit=$(git commit-tree "$tree" "${parent[@]}" -m 'Refresh public project status')
+          git push origin "$commit:$ref"

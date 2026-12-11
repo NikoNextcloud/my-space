@@ -43,6 +43,7 @@ createServer(async (req, res) => {
     const allowed = [
       "/index.html",
       "/app.js",
+      "/github-public.js",
       "/styles.css",
       "/projects.js",
       "/links.js",
